@@ -203,6 +203,9 @@ export class LlmProbe {
     this.serverIsOpenAI = null; // true = OpenAI-compatible
     /** Whether /v1/models (or /slots) answered without credentials. null = unknown. */
     this.authOpen = null;
+    /** llama.cpp /metrics support: null until probed, then true/false. */
+    this._llamaMetricsCapability = null;
+    this._llamaMetricsCheckedAt = 0;
     this.stepId = 0;
     this.modelId = null;
     this.modelPath = null;
@@ -686,6 +689,8 @@ export class LlmProbe {
     this.serverIsOpenAI = null;
     this.backendType = null;
     this.authOpen = null;
+    this._llamaMetricsCapability = null;
+    this._llamaMetricsCheckedAt = 0;
     this.modelId = null;
     this.modelPath = null;
     this.models = [];
@@ -4580,9 +4585,40 @@ export class LlmProbe {
           this.modelPath = null;
         }
         if (raw) this.modelId = normalizeModelId(raw);
-        this.contextLength = props.total_context_length || props.context_length || this.contextLength;
+        this.contextLength =
+          props.total_context_length ||
+          props.context_length ||
+          props.default_generation_settings?.n_ctx ||
+          this.contextLength;
       }
     } catch {}
+
+    // Optional Prometheus gauges: llama-server and gufo both expose /metrics.
+    // Probe once, then skip for a while when the build has no /metrics so a
+    // plain llama.cpp is not hit with a 404 on every poll.
+    if (
+      this._llamaMetricsCapability !== false ||
+      now - this._llamaMetricsCheckedAt > 10 * 60_000
+    ) {
+      try {
+        const metricsRes = await this._fetch(`${this.baseUrl}/metrics`);
+        this._llamaMetricsCheckedAt = now;
+        if (metricsRes.ok) {
+          this._llamaMetricsCapability = true;
+          const txt = await metricsRes.text();
+          const kv = this._getPromMetric(txt, "llamacpp:kv_cache_usage_ratio");
+          if (kv != null) this.kvCacheUsage = Math.max(0, Math.min(1, kv));
+          const running = this._getPromMetric(txt, "llamacpp:requests_processing");
+          if (running != null) this.requestsRunning = Math.max(0, Math.round(running));
+          const waiting = this._getPromMetric(txt, "llamacpp:requests_deferred");
+          if (waiting != null) this.requestsWaiting = Math.max(0, Math.round(waiting));
+        } else {
+          this._llamaMetricsCapability = false;
+        }
+      } catch {
+        this._llamaMetricsCapability = false;
+      }
+    }
 
     this.backendType = "llama.cpp";
     return this._getSnapshot();
